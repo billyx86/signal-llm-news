@@ -14,13 +14,6 @@
 - **Tests**: Vitest setup with coverage for news utilities
 - **Documentation**: Contributing guide and code style documentation
 
-## Live demo (static SPA)
-
-A self-contained demo lives on the `gh-pages` branch (single `index.html` with seeded data, filters, search, story detail, bookmarks).
-
-- Repo: https://github.com/billyx86/signal-llm-news
-- Branch: `gh-pages`
-
 ## TanStack Start app (`main`)
 
 Full stack on `main`:
@@ -39,7 +32,6 @@ npm install
 npm run dev        # 0.0.0.0:8080
 npm run build
 npm run typecheck
-bash startup.sh    # idempotent non-blocking start
 ```
 
 ### Layout
@@ -53,13 +45,20 @@ src/
   routes/       __root, index, story.$id
 ```
 
+## Deployment
+
+Signal is a **TanStack Start SSR** application, not a static SPA.
+
+- `npm run build` compiles the app with Vite and Nitro using the `vercel` preset (`vite.config.ts`), producing a Vercel Build Output bundle in `.vercel/output` deployable to Vercel.
+- Live RSS/Atom ingestion runs server-side via the `fetchFeedXml` server function (`src/lib/feed-proxy.ts` → `src/lib/feed-proxy.server.ts`) to bypass browser CORS and enforce the SSRF URL guard, so a static GitHub Pages deployment is not viable.
+
 ## Design
 
 Cool ink neutrals, single amber accent, magazine density, hairline dividers, strong type hierarchy. Not purple AI gradient slop.
 
 ## SEO
 
-Per-route `<title>`, Open Graph, Twitter Card, and canonical link metadata are built from a single source of truth in `src/lib/seo.ts`, where the canonical `SITE_ORIGIN` is set to the project Pages URL (`https://billyx86.github.io/signal-llm-news`). Crawler artefacts (`public/sitemap.xml` and `public/robots.txt`) are committed in `public/` and guarded against drift by `src/__tests__/seo-assets.test.ts`; whenever the seeded story archive in `src/data/news.ts` changes, re-run the builders (`buildSitemapXml(stories)` and `buildRobotsTxt()`) and commit both files.
+Per-route `<title>`, Open Graph, Twitter Card, and canonical link metadata are built from a single source of truth in `src/lib/seo.ts`. `SITE_ORIGIN` is currently set to the retired GitHub Pages URL (`https://billyx86.github.io/signal-llm-news`) and must be re-pointed at the real deploy origin once one exists. Crawler artefacts (`public/sitemap.xml` and `public/robots.txt`) are committed in `public/` and guarded against drift by `src/__tests__/seo-assets.test.ts`; whenever `SITE_ORIGIN` or the seeded story archive in `src/data/news.ts` changes, re-run the builders (`buildSitemapXml(stories)` and `buildRobotsTxt()`) and commit both files.
 
 ---
 
