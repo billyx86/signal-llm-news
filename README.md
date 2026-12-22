@@ -29,9 +29,11 @@ Full stack on `main`:
 
 ```bash
 npm install
-npm run dev        # 0.0.0.0:8080
+npm run dev                # 0.0.0.0:8080
 npm run build
 npm run typecheck
+npm run generate:seo       # regenerate public/sitemap.xml + public/robots.txt
+npm run generate:seo:check # verify committed SEO files have not drifted
 ```
 
 ### Layout
@@ -58,7 +60,14 @@ Cool ink neutrals, single amber accent, magazine density, hairline dividers, str
 
 ## SEO
 
-Per-route `<title>`, Open Graph, Twitter Card, and canonical link metadata are built from a single source of truth in `src/lib/seo.ts`. `SITE_ORIGIN` is currently set to the retired GitHub Pages URL (`https://billyx86.github.io/signal-llm-news`) and must be re-pointed at the real deploy origin once one exists. Crawler artefacts (`public/sitemap.xml` and `public/robots.txt`) are committed in `public/` and guarded against drift by `src/__tests__/seo-assets.test.ts`; whenever `SITE_ORIGIN` or the seeded story archive in `src/data/news.ts` changes, re-run the builders (`buildSitemapXml(stories)` and `buildRobotsTxt()`) and commit both files.
+Per-route `<title>`, Open Graph, Twitter Card, and canonical link metadata are built from a single source of truth in `src/lib/seo.ts`. `SITE_ORIGIN` is currently set to the retired GitHub Pages URL (`https://billyx86.github.io/signal-llm-news`) and must be re-pointed at the real deploy origin once one exists.
+
+Crawler artefacts (`public/sitemap.xml` and `public/robots.txt`) are committed in `public/` and generated from `buildSitemapXml(stories)` / `buildRobotsTxt()` (`src/lib/seo.ts`) and the seeded archive (`src/data/news.ts`):
+
+- `npm run generate:seo` — regenerates `public/sitemap.xml` and `public/robots.txt` in place.
+- `npm run generate:seo:check` — diffs the committed files against fresh builds and exits `1` on any drift (the same check also runs inside `npm test` via `src/__tests__/seo-assets.test.ts`).
+
+Whenever `SITE_ORIGIN`, the SEO builders in `src/lib/seo.ts`, or the seeded story archive in `src/data/news.ts` changes, run `npm run generate:seo` and commit both updated files. Both scripts execute `scripts/generate-seo.ts` by shelling out to `vite-node` (already installed as a transitive dependency of `vitest`, so no extra dependencies are required).
 
 ---
 
