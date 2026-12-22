@@ -8,7 +8,9 @@
     "preview": "vite preview --host 0.0.0.0 --port 8080",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "test:watch": "vitest"
+    "test:watch": "vitest",
+    "generate:seo": "vite-node --config vitest.config.ts scripts/generate-seo.ts",
+    "generate:seo:check": "vite-node --config vitest.config.ts scripts/generate-seo.ts --check"
   },
   "dependencies": {
     "@tailwindcss/vite": "^4.1.11",
