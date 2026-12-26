@@ -9,7 +9,14 @@
  * {@link proxyFeedXml} from `feed-proxy.server.ts`, which gates requests to
  * either the built-in {@link RSS_FEEDS} allowlist or a public host that
  * passes the SSRF-safe {@link validateFeedUrl} guard (issue #16 user feeds),
- * so the proxy can never be pointed at internal addresses.
+ * and resolves the target hostname via {@link resolvePublicHost} before every
+ * upstream fetch (issue #36) — failing closed with `403` if DNS returns any
+ * non-public address, an empty answer, a timeout, or an error.
+ *
+ * Note on residual TOCTOU: because the proxy uses Node's built-in `fetch()`
+ * without a custom `undici` dispatcher, `fetch()` performs its own DNS lookup
+ * on connect; connect-time IP pinning is deferred and documented in
+ * `feed-proxy.server.ts` and `README.md`.
  */
 import { createServerFn } from '@tanstack/react-start'
 import { z } from 'zod'

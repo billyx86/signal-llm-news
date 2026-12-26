@@ -1,5 +1,12 @@
-import { describe, it, expect } from 'vitest'
-import { validateFeedUrl, isPublicHost } from '@/lib/feed-url-guard'
+import { describe, it, expect, vi, afterEach } from 'vitest'
+import {
+  validateFeedUrl,
+  isPublicHost,
+  resolvePublicHost,
+  setHostLookup,
+  DEFAULT_DNS_TIMEOUT_MS,
+  type HostLookup,
+} from '@/lib/feed-url-guard'
 
 describe('validateFeedUrl — happy path', () => {
   it('accepts a well-formed https feed URL and normalises it', () => {
@@ -167,5 +174,157 @@ describe('isPublicHost — direct host checks', () => {
     expect(isPublicHost('0.0.0.0')).toBe(false)
     expect(isPublicHost('0.1.2.3')).toBe(false)
     expect(isPublicHost('255.255.255.255')).toBe(false)
+  })
+})
+
+describe('resolvePublicHost — fetch-time DNS guard (issue #36)', () => {
+  type LookupMock = ReturnType<typeof vi.fn<Parameters<HostLookup>, ReturnType<HostLookup>>>
+  const makeLookup = (impl: HostLookup): LookupMock =>
+    vi.fn<Parameters<HostLookup>, ReturnType<HostLookup>>(impl)
+
+  afterEach(() => {
+    setHostLookup(null)
+    vi.useRealTimers()
+  })
+
+  it('resolves a public hostname with { all: true, family: 0 } and returns the verified addresses', async () => {
+    const lookup = makeLookup(async () => [
+      { address: '93.184.216.34', family: 4 },
+      { address: '2606:2800:220:1:248:1893:25c8:1946', family: 6 },
+    ])
+
+    const res = await resolvePublicHost('Example.COM.', { lookup })
+
+    expect(res).toEqual({
+      ok: true,
+      addresses: [
+        { address: '93.184.216.34', family: 4 },
+        { address: '2606:2800:220:1:248:1893:25c8:1946', family: 6 },
+      ],
+    })
+    expect(lookup).toHaveBeenCalledTimes(1)
+    expect(lookup).toHaveBeenCalledWith('example.com', { all: true, family: 0 })
+  })
+
+  it('short-circuits already-validated public IP literals without calling DNS', async () => {
+    const lookup = makeLookup(async () => [])
+
+    const v4 = await resolvePublicHost('8.8.8.8', { lookup })
+    const v6 = await resolvePublicHost('[2606:4700:4700::1111]', { lookup })
+
+    expect(v4).toEqual({ ok: true, addresses: [{ address: '8.8.8.8', family: 4 }] })
+    expect(v6).toEqual({
+      ok: true,
+      addresses: [{ address: '2606:4700:4700::1111', family: 6 }],
+    })
+    expect(lookup).not.toHaveBeenCalled()
+  })
+
+  it.each(['', '   ', 'localhost', 'sub.localhost', '127.0.0.1', '[::1]', '169.254.169.254'])(
+    'rejects %j immediately with zero DNS calls',
+    async (host) => {
+      const lookup = makeLookup(async () => [{ address: '93.184.216.34', family: 4 }])
+
+      const res = await resolvePublicHost(host, { lookup })
+
+      expect(res.ok).toBe(false)
+      expect(lookup).not.toHaveBeenCalled()
+    },
+  )
+
+  it.each([
+    ['IPv4 loopback', { address: '127.0.0.1', family: 4 }],
+    ['cloud metadata', { address: '169.254.169.254', family: 4 }],
+    ['RFC1918 10.x', { address: '10.0.0.1', family: 4 }],
+    ['RFC1918 172.16.x', { address: '172.16.5.4', family: 4 }],
+    ['RFC1918 192.168.x', { address: '192.168.1.1', family: 4 }],
+    ['CGNAT', { address: '100.64.0.1', family: 4 }],
+    ['0.0.0.0', { address: '0.0.0.0', family: 4 }],
+    ['IPv6 loopback', { address: '::1', family: 6 }],
+    ['IPv6 unspecified', { address: '::', family: 6 }],
+    ['IPv6 ULA', { address: 'fd12:3456::1', family: 6 }],
+    ['IPv6 link-local with zone', { address: 'fe80::1%eth0', family: 6 }],
+    ['IPv4-mapped IPv6 loopback (dotted)', { address: '::ffff:127.0.0.1', family: 6 }],
+    ['IPv4-mapped IPv6 loopback (hex)', { address: '::ffff:7f00:1', family: 6 }],
+    ['IPv4-mapped IPv6 metadata', { address: '::ffff:169.254.169.254', family: 6 }],
+  ] as const)('rejects a hostname resolving to %s', async (_label, record) => {
+    const lookup = makeLookup(async () => [record])
+
+    const res = await resolvePublicHost('rebind.example', { lookup })
+
+    expect(res.ok).toBe(false)
+    if (!res.ok) expect(res.reason).toMatch(/non-public/i)
+  })
+
+  it('rejects if ANY resolved address is non-public in a multi-record answer', async () => {
+    const lookup = makeLookup(async () => [
+      { address: '93.184.216.34', family: 4 },
+      { address: '127.0.0.1', family: 4 },
+    ])
+
+    const res = await resolvePublicHost('dual.example', { lookup })
+
+    expect(res.ok).toBe(false)
+  })
+
+  it('fails closed when DNS returns an empty address list', async () => {
+    const lookup = makeLookup(async () => [])
+
+    const res = await resolvePublicHost('empty.example', { lookup })
+
+    expect(res.ok).toBe(false)
+    if (!res.ok) expect(res.reason).toMatch(/no addresses/i)
+  })
+
+  it('fails closed when DNS lookup rejects or throws', async () => {
+    const lookup = makeLookup(async () => {
+      throw new Error('ENOTFOUND')
+    })
+
+    const res = await resolvePublicHost('missing.example', { lookup })
+
+    expect(res.ok).toBe(false)
+    if (!res.ok) expect(res.reason).toMatch(/failed/i)
+  })
+
+  it('fails closed when DNS returns a malformed or non-IP value', async () => {
+    const lookup = makeLookup(async () => [
+      { address: 'not-an-ip-address', family: 4 },
+    ])
+
+    const res = await resolvePublicHost('weird.example', { lookup })
+
+    expect(res.ok).toBe(false)
+  })
+
+  it('fails closed when DNS lookup exceeds the timeout', async () => {
+    vi.useFakeTimers()
+    let rejectLate: (err: Error) => void = () => {}
+    const lookup = makeLookup(
+      () =>
+        new Promise((_, reject) => {
+          rejectLate = reject
+        }),
+    )
+
+    const pending = resolvePublicHost('slow.example', { lookup })
+    await vi.advanceTimersByTimeAsync(DEFAULT_DNS_TIMEOUT_MS + 1)
+    const res = await pending
+
+    // A late rejection from the abandoned lookup must not cause an unhandled rejection.
+    rejectLate(new Error('late failure'))
+
+    expect(res.ok).toBe(false)
+    if (!res.ok) expect(res.reason).toMatch(/timed out/i)
+  })
+
+  it('uses the module-level setHostLookup test seam when no per-call lookup is provided', async () => {
+    const lookup = makeLookup(async () => [{ address: '1.1.1.1', family: 4 }])
+    setHostLookup(lookup)
+
+    const res = await resolvePublicHost('seamed.example')
+
+    expect(res).toEqual({ ok: true, addresses: [{ address: '1.1.1.1', family: 4 }] })
+    expect(lookup).toHaveBeenCalledWith('seamed.example', { all: true, family: 0 })
   })
 })
