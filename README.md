@@ -199,8 +199,14 @@ The module is built so that **a single bad feed can never break the digest**:
 >    SSRF-safe guard — `http:`/`https:` with a public host (no loopback,
 >    private, link-local, CGNAT, or reserved range, no `localhost`).
 >
-> Everything else is rejected with `403` before any network call is made, and
-> the proxy fetches the guard's *normalised* URL, never the raw user input.
+> Everything else is rejected with `403` before any DNS or network call is
+> made, and the proxy fetches the guard's *normalised* URL, never the raw user
+> input. Before every upstream fetch (cache miss or stale revalidation, for
+> **both** built-in and user feeds), the proxy also resolves the hostname via
+> `resolvePublicHost` (`node:dns` `lookup(host, { all: true, family: 0 })` with
+> a 5 s timeout, failing closed on any non-public IP, empty answer, timeout, or
+> resolver error). Fresh TTL cache hits skip DNS because the cached body came
+> from a prior verified fetch.
 > The proxy also keeps a short-TTL in-process cache per feed (120 s, see
 > `FEED_CACHE_TTL_MS` in `feed-proxy.server.ts`) and revalidates expired
 > entries with `If-None-Match` / `If-Modified-Since`, so multiple tabs or
@@ -234,12 +240,25 @@ app does not poll it twice. Changes take effect on the next 5-minute refresh
 | `normalizeFeedKey(url)`          | Canonical URL key used for dedupe (lowercase host, default port and trailing slash dropped). |
 | `nameFromFeedUrl(url)`           | Derives a display name from the host when the user gives none. |
 | `validateFeedUrl(raw)` (`src/lib/feed-url-guard.ts`) | SSRF-safe validation: `http(s)` + public host only. Pure and synchronous; shared by the proxy and the settings panel. |
+| `resolvePublicHost(host, opts?)` (`src/lib/feed-url-guard.ts`) | Async server-side DNS guard (issue #36): resolves all IPv4/IPv6 records with a 5 s timeout, checks every IP with the same private-range rules, and fails closed on errors/timeouts/empty answers. |
 | `getActiveFeeds(userFeeds?)` (`src/lib/feed.ts`) | Built-in `RSS_FEEDS` + enabled, de-duplicated user feeds — what the pipeline fetches. |
 
-> ⚠️ **Known limitation (by design)** — a public *DNS hostname* is accepted
-> because the guard is pure and synchronous and cannot resolve DNS. DNS
-> rebinding of a public name to a private IP is out of scope; the literal-IP
-> and `localhost` rejection covers the SSRF vectors that matter here.
+> ⚠️ **Fetch-time DNS guard & residual TOCTOU window (issue #36)** —
+> `validateFeedUrl` stays pure and synchronous so the browser settings panel
+> can validate inline, while `proxyFeedXml` runs `resolvePublicHost` on the
+> server before every upstream fetch (cache miss or stale revalidation, for
+> both built-in and user feeds) and refuses with `403` if any resolved address
+> is private/loopback/link-local/reserved or if DNS fails or times out.
+>
+> **What remains out of scope (honest):** because the proxy uses Node's
+> built-in `fetch()` without an `undici` dependency, `fetch()` performs its own
+> DNS lookup when opening the socket. A fast-TTL attacker-controlled DNS server
+> can still return a public IP for `resolvePublicHost` and rebind to a private
+> IP in that narrow TOCTOU window before connect (and `fetch()` follows HTTP
+> redirects by default). Closing that residual window requires connect-time IP
+> pinning — e.g. an `undici` custom `Agent` dispatcher with a pinned `lookup`
+> preserving TLS SNI/certificate verification plus per-hop redirect validation
+> — tracked as a follow-up.
 
 ### Cross-tab sync (issue #22)
 
