@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, afterEach } from 'vitest'
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import {
   proxyFeedXml,
   clearFeedCache,
@@ -6,6 +6,11 @@ import {
   FEED_CACHE_TTL_MS,
   MAX_FEED_CACHE_ENTRIES,
 } from '@/lib/feed-proxy.server'
+import {
+  setHostLookup,
+  DEFAULT_DNS_TIMEOUT_MS,
+  type HostLookup,
+} from '@/lib/feed-url-guard'
 import {
   RSS_FEEDS,
   fetchAllFeeds,
@@ -23,7 +28,22 @@ const SAMPLE = `<?xml version="1.0"?>
   </item>
 </channel></rss>`
 
+const PUBLIC_DNS_RECORDS = [{ address: '93.184.216.34', family: 4 }] as const
+let lookupMock: ReturnType<
+  typeof vi.fn<Parameters<HostLookup>, ReturnType<HostLookup>>
+>
+
+beforeEach(() => {
+  // Stub DNS globally for proxy tests so no test ever hits the real network.
+  lookupMock = vi.fn<Parameters<HostLookup>, ReturnType<HostLookup>>(
+    async () => PUBLIC_DNS_RECORDS,
+  )
+  setHostLookup(lookupMock)
+})
+
 afterEach(() => {
+  setHostLookup(null)
+  vi.useRealTimers()
   vi.unstubAllGlobals()
   vi.restoreAllMocks()
   clearFeedCache()
@@ -311,8 +331,12 @@ describe('feed proxy — single-flight + env-configurable TTL (issue #27)', () =
     vi.stubGlobal('fetch', fetchMock)
 
     const pending = Promise.all([proxyFeedXml(OPENAI), proxyFeedXml(OPENAI)])
-    // Both calls have entered the proxy; only one may have touched the network.
-    expect(fetchMock).toHaveBeenCalledTimes(1)
+    // Both calls have entered the proxy; wait until the single upstream fetch
+    // starts (after the shared DNS check) and verify only one fetch ran.
+    await vi.waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+    })
+    expect(lookupMock).toHaveBeenCalledTimes(1)
 
     resolveUpstream(new Response(SAMPLE, { status: 200 }))
     const [first, second] = await pending
@@ -347,6 +371,9 @@ describe('feed proxy — single-flight + env-configurable TTL (issue #27)', () =
     vi.stubGlobal('fetch', fetchMock)
 
     const pending = Promise.all([proxyFeedXml(OPENAI), proxyFeedXml(OPENAI)])
+    await vi.waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+    })
     resolveUpstream(new Response('boom', { status: 500 }))
     const [first, second] = await pending
     expect(first).toMatchObject({ ok: false, status: 500 })
@@ -423,5 +450,130 @@ describe('feed proxy — single-flight + env-configurable TTL (issue #27)', () =
       if (previous === undefined) delete process.env.FEED_PROXY_TTL_MS
       else process.env.FEED_PROXY_TTL_MS = previous
     }
+  })
+})
+
+describe('feed proxy — fetch-time DNS-rebinding guard (issue #36)', () => {
+  const USER_FEED = 'https://rebind.example/rss.xml'
+
+  it('rejects a user feed whose hostname resolves to a non-public IP without calling fetch', async () => {
+    lookupMock.mockResolvedValueOnce([{ address: '127.0.0.1', family: 4 }])
+    const fetchMock = vi.fn(async () => new Response('secret', { status: 200 }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    const res = await proxyFeedXml(USER_FEED)
+
+    expect(res.ok).toBe(false)
+    expect(res.status).toBe(403)
+    expect(res.body).toMatch(/non-public/i)
+    expect(fetchMock).not.toHaveBeenCalled()
+    expect(feedCacheStats().entries).toBe(0)
+  })
+
+  it('enforces DNS validation on curated allowlist feeds too (defense in depth)', async () => {
+    lookupMock.mockResolvedValueOnce([{ address: '169.254.169.254', family: 4 }])
+    const fetchMock = vi.fn(async () => new Response('metadata', { status: 200 }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    const res = await proxyFeedXml(OPENAI)
+
+    expect(res.ok).toBe(false)
+    expect(res.status).toBe(403)
+    expect(lookupMock).toHaveBeenCalledWith('openai.com', { all: true, family: 0 })
+    expect(fetchMock).not.toHaveBeenCalled()
+    expect(feedCacheStats().entries).toBe(0)
+  })
+
+  it('rejects when DNS returns a mix of public and private addresses', async () => {
+    lookupMock.mockResolvedValueOnce([
+      { address: '93.184.216.34', family: 4 },
+      { address: '::ffff:127.0.0.1', family: 6 },
+    ])
+    const fetchMock = vi.fn(async () => new Response('secret', { status: 200 }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    const res = await proxyFeedXml(USER_FEED)
+
+    expect(res.ok).toBe(false)
+    expect(res.status).toBe(403)
+    expect(fetchMock).not.toHaveBeenCalled()
+  })
+
+  it('fails closed with 403 and zero fetch on DNS lookup errors and empty results', async () => {
+    const fetchMock = vi.fn(async () => new Response('secret', { status: 200 }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    lookupMock.mockRejectedValueOnce(new Error('ENOTFOUND'))
+    const errored = await proxyFeedXml(USER_FEED)
+    expect(errored).toMatchObject({ ok: false, status: 403 })
+
+    lookupMock.mockResolvedValueOnce([])
+    const empty = await proxyFeedXml(USER_FEED)
+    expect(empty).toMatchObject({ ok: false, status: 403 })
+
+    expect(fetchMock).not.toHaveBeenCalled()
+  })
+
+  it('fails closed with 403 and zero fetch when DNS lookup times out', async () => {
+    vi.useFakeTimers()
+    lookupMock.mockImplementationOnce(() => new Promise(() => {}))
+    const fetchMock = vi.fn(async () => new Response('secret', { status: 200 }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    const pending = proxyFeedXml(USER_FEED)
+    await vi.advanceTimersByTimeAsync(DEFAULT_DNS_TIMEOUT_MS + 1)
+    const res = await pending
+
+    expect(res.ok).toBe(false)
+    expect(res.status).toBe(403)
+    expect(res.body).toMatch(/timed out/i)
+    expect(fetchMock).not.toHaveBeenCalled()
+  })
+
+  it('makes zero DNS and zero fetch calls when the URL guard rejects up front', async () => {
+    const fetchMock = vi.fn(async () => new Response('secret', { status: 200 }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    const literal = await proxyFeedXml('http://127.0.0.1/admin')
+    const localhost = await proxyFeedXml('http://localhost/rss')
+    const badScheme = await proxyFeedXml('file:///etc/passwd')
+
+    expect(literal).toMatchObject({ ok: false, status: 403 })
+    expect(localhost).toMatchObject({ ok: false, status: 403 })
+    expect(badScheme).toMatchObject({ ok: false, status: 403 })
+    expect(lookupMock).not.toHaveBeenCalled()
+    expect(fetchMock).not.toHaveBeenCalled()
+  })
+
+  it('skips DNS on a fresh TTL cache hit, but re-resolves on stale revalidation and blocks rebinding', async () => {
+    let fakeNow = 1_000_000
+    vi.spyOn(Date, 'now').mockImplementation(() => fakeNow)
+
+    const fetchMock = vi.fn(async () => new Response(SAMPLE, { status: 200 }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    // Initial cache miss resolves DNS once and caches the body.
+    const first = await proxyFeedXml(USER_FEED)
+    expect(first.ok).toBe(true)
+    expect(lookupMock).toHaveBeenCalledTimes(1)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+
+    // Within TTL: served from cache — zero additional DNS or fetch calls.
+    const cached = await proxyFeedXml(USER_FEED)
+    expect(cached.ok).toBe(true)
+    expect(cached.fromCache).toBe(true)
+    expect(lookupMock).toHaveBeenCalledTimes(1)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+
+    // Expire the TTL; attacker rebinds the hostname to a private IP before
+    // revalidation. The proxy must re-resolve, reject with 403, and never fetch.
+    fakeNow += FEED_CACHE_TTL_MS + 1
+    lookupMock.mockResolvedValueOnce([{ address: '10.0.0.42', family: 4 }])
+
+    const rebound = await proxyFeedXml(USER_FEED)
+    expect(rebound.ok).toBe(false)
+    expect(rebound.status).toBe(403)
+    expect(lookupMock).toHaveBeenCalledTimes(2)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
   })
 })

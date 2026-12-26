@@ -28,15 +28,26 @@
  *   `::ffff:a.b.c.d` IPv4-mapped IPv6);
  * - `localhost` / `*.localhost` hostnames are rejected outright.
  *
- * ## Known limitation (honest, by design)
- * A **public DNS hostname** (e.g. `https://example.com/rss`) is accepted
- * because we cannot see the address it resolves to without doing DNS — and
- * doing so synchronously in a pure guard is not possible. The proxy still
- * only ever returns the *document body* to the requesting client (never
- * internal hostnames/ports), and DNS-rebinding of a public name to a private
- * IP is a separate, out-of-scope threat. The literal-IP and `localhost`
- * rejection covers the SSRF vectors the acceptance criteria call out
- * (`http://127.0.0.1`, private/loopback hosts).
+ * ## Fetch-time DNS resolution & residual TOCTOU window (issue #36)
+ * {@link isPublicHost} and {@link validateFeedUrl} stay pure and synchronous
+ * so the browser settings panel can run them inline, which means they must
+ * accept public DNS hostnames by name. On the server, {@link resolvePublicHost}
+ * closes the static-DNS-to-private-IP gap at fetch time: it resolves the
+ * hostname via `node:dns`'s `lookup(host, { all: true, family: 0 })` under a
+ * bounded timeout (default {@link DEFAULT_DNS_TIMEOUT_MS}, 5 s), classifies
+ * every returned IPv4/IPv6 address with the exact same private-range rules,
+ * and fails closed on any non-public address, empty answer, timeout, or
+ * resolver error.
+ *
+ * **Residual limitation (honest):** because `feed-proxy.server.ts` uses
+ * Node's built-in `fetch()` without an `undici` dependency, the socket
+ * connect performs its own DNS lookup after {@link resolvePublicHost} returns.
+ * A fast-TTL DNS-rebinding attacker can still swap the answer in that narrow
+ * TOCTOU window between check and connect (and `fetch()` follows redirects by
+ * default). Eliminating the TOCTOU window requires pinning the verified IP at
+ * connect time (e.g. an `undici` custom `Agent` dispatcher with a pinned
+ * `lookup` that preserves TLS SNI / certificate verification) and validating
+ * redirect hops.
  */
 
 /** A successful validation carries the canonical URL to store and fetch. */
@@ -248,4 +259,192 @@ export function validateFeedUrl(raw: string): FeedUrlValidation {
   }
 
   return { ok: true, url: parsed.href }
+}
+
+/** A single resolved IP record (matches `node:dns`'s `LookupAddress`). */
+export interface ResolvedAddress {
+  readonly address: string
+  readonly family: number
+}
+
+/** Async lookup function matching `node:dns/promises`'s `lookup(host, { all: true, family: 0 })`. */
+export type HostLookup = (
+  host: string,
+  options: { all: true; family: 0 },
+) => Promise<readonly ResolvedAddress[]>
+
+/** Options for {@link resolvePublicHost}. */
+export interface ResolvePublicHostOptions {
+  /** Override the DNS lookup implementation for this call (test seam). */
+  readonly lookup?: HostLookup
+  /** Maximum milliseconds to wait for DNS resolution (default {@link DEFAULT_DNS_TIMEOUT_MS}). */
+  readonly timeoutMs?: number
+}
+
+/** Result when every resolved IP for a host is verified public. */
+export interface PublicHostResolutionValid {
+  readonly ok: true
+  /** Verified public addresses returned by DNS (or the literal IP itself). */
+  readonly addresses: readonly ResolvedAddress[]
+}
+
+/** Result when a host fails pre-check, DNS resolution, timeout, or IP classification. */
+export interface PublicHostResolutionInvalid {
+  readonly ok: false
+  readonly reason: string
+}
+
+export type PublicHostResolution =
+  | PublicHostResolutionValid
+  | PublicHostResolutionInvalid
+
+/** Default DNS lookup timeout in milliseconds (fail closed on expiry). */
+export const DEFAULT_DNS_TIMEOUT_MS = 5_000
+
+class DnsTimeoutError extends Error {
+  constructor(timeoutMs: number) {
+    super(`DNS lookup timed out after ${timeoutMs}ms`)
+    this.name = 'DnsTimeoutError'
+  }
+}
+
+type NodeDnsPromises = typeof import('node:dns/promises')
+const DNS_PROMISES_SPECIFIER = 'node:dns/promises'
+
+async function defaultHostLookup(
+  host: string,
+  options: { all: true; family: 0 },
+): Promise<readonly ResolvedAddress[]> {
+  // Loaded dynamically via a non-literal specifier so Vite does not try to
+  // resolve `node:dns/promises` when bundling `validateFeedUrl` for the browser.
+  const { lookup } = (await import(
+    /* @vite-ignore */ DNS_PROMISES_SPECIFIER
+  )) as NodeDnsPromises
+  return lookup(host, options)
+}
+
+let activeHostLookup: HostLookup = defaultHostLookup
+
+/**
+ * Replace the default DNS lookup function used by {@link resolvePublicHost}
+ * when no per-call `options.lookup` is passed. Intended as a test seam so
+ * server tests can stub DNS without hitting the network; pass `null` to
+ * restore `node:dns/promises`'s `lookup`.
+ */
+export function setHostLookup(lookup: HostLookup | null): void {
+  activeHostLookup = lookup ?? defaultHostLookup
+}
+
+/**
+ * Classify a resolved IP string using the exact same rules as the literal-IP
+ * path ({@link isPrivateIPv4} / {@link isPrivateIPv6}). Unlike
+ * {@link isPublicHost}, non-IP strings fail closed instead of being treated as
+ * hostnames.
+ */
+function isPublicIp(address: string): boolean {
+  const normalized = normalizeHost(address)
+  if (normalized === '') return false
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(normalized)) return !isPrivateIPv4(normalized)
+  if (normalized.includes(':')) return !isPrivateIPv6(normalized)
+  return false
+}
+
+function literalIpFamily(normalizedHost: string): 4 | 6 | null {
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(normalizedHost)) return 4
+  if (normalizedHost.includes(':')) return 6
+  return null
+}
+
+async function lookupWithTimeout(
+  lookup: HostLookup,
+  host: string,
+  timeoutMs: number,
+): Promise<readonly ResolvedAddress[]> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const lookupPromise = Promise.resolve().then(() =>
+    lookup(host, { all: true, family: 0 }),
+  )
+  // Suppress unhandled rejection if the timeout wins the race and the
+  // underlying lookup rejects afterwards.
+  lookupPromise.catch(() => {})
+
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      reject(new DnsTimeoutError(timeoutMs))
+    }, timeoutMs)
+  })
+
+  try {
+    return await Promise.race([lookupPromise, timeoutPromise])
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
+  }
+}
+
+/**
+ * Resolve `host` via DNS and verify that **every** returned address is public
+ * (issue #36).
+ *
+ * - Rejects non-public literal IPs, `localhost` / `*.localhost`, and empty
+ *   hosts immediately without touching DNS.
+ * - Short-circuits already-validated public IPv4/IPv6 literals without a DNS
+ *   round-trip.
+ * - For hostnames, resolves all IPv4 and IPv6 records (`{ all: true, family: 0 }`)
+ *   under a bounded timeout (default {@link DEFAULT_DNS_TIMEOUT_MS}, 5 s).
+ * - Fails closed on any non-public address in the answer set, an empty answer,
+ *   a timeout, or any resolver error.
+ * - Returns the verified {@link ResolvedAddress} list on success so callers
+ *   can inspect or pin against it.
+ */
+export async function resolvePublicHost(
+  host: string,
+  options: ResolvePublicHostOptions = {},
+): Promise<PublicHostResolution> {
+  const normalized = normalizeHost(host)
+  if (!isPublicHost(normalized)) {
+    return { ok: false, reason: 'Host is not a public address.' }
+  }
+
+  const literalFamily = literalIpFamily(normalized)
+  if (literalFamily !== null) {
+    return {
+      ok: true,
+      addresses: [{ address: normalized, family: literalFamily }],
+    }
+  }
+
+  const lookup = options.lookup ?? activeHostLookup
+  const timeoutMs =
+    options.timeoutMs !== undefined &&
+    Number.isFinite(options.timeoutMs) &&
+    options.timeoutMs >= 0
+      ? options.timeoutMs
+      : DEFAULT_DNS_TIMEOUT_MS
+
+  let records: readonly ResolvedAddress[]
+  try {
+    records = await lookupWithTimeout(lookup, normalized, timeoutMs)
+  } catch (err) {
+    if (err instanceof DnsTimeoutError) {
+      return { ok: false, reason: 'Host DNS resolution timed out.' }
+    }
+    return { ok: false, reason: 'Host DNS resolution failed.' }
+  }
+
+  if (!Array.isArray(records) || records.length === 0) {
+    return { ok: false, reason: 'Host resolved to no addresses.' }
+  }
+
+  const verified: ResolvedAddress[] = []
+  for (const record of records) {
+    if (!record || typeof record.address !== 'string' || !isPublicIp(record.address)) {
+      return { ok: false, reason: 'Host resolved to a non-public address.' }
+    }
+    verified.push({
+      address: normalizeHost(record.address),
+      family: record.family,
+    })
+  }
+
+  return { ok: true, addresses: verified }
 }

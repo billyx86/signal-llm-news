@@ -16,17 +16,36 @@
  * **SSRF safety:** a proxy that accepts an arbitrary `?url=` is an
  * open server-side-request-forgery vector — an attacker could point it at
  * internal hosts (`http://169.254.169.254/...`, `http://127.0.0.1/...`) and
- * read the response. Two gates apply:
+ * read the response. Three layers apply:
  *
  * 1. **Built-in allowlist** — a URL that exactly matches one of the app's
- *    curated {@link RSS_FEEDS} entries is trusted as-is.
- * 2. **SSRF-safe guard** (issue #16) — any other URL (i.e. a user-added
+ *    curated {@link RSS_FEEDS} entries passes the URL gate as-is.
+ * 2. **SSRF-safe URL guard** (issue #16) — any other URL (i.e. a user-added
  *    feed) is accepted only if it passes {@link validateFeedUrl}: an
  *    `http:`/`https:` URL whose host is a public address (no loopback,
- *    private, link-local, CGNAT, or reserved range, no `localhost`).
- *    Anything else is rejected with `403` before any network call is made,
- *    and the proxy fetches the guard's *normalised* URL, never the raw
- *    user input.
+ *    private, link-local, CGNAT, or reserved range, no `localhost`, no
+ *    embedded credentials). Anything else is rejected with `403` before any
+ *    DNS or network call is made, and the proxy fetches the guard's
+ *    *normalised* URL, never the raw user input.
+ * 3. **Fetch-time DNS resolution guard** (issue #36) — on every cache miss or
+ *    stale-entry revalidation, for **both** built-in allowlist feeds and user
+ *    feeds (defense in depth), the proxy resolves the target hostname via
+ *    {@link resolvePublicHost} (`node:dns` `lookup(host, { all: true, family: 0 })`
+ *    under a bounded timeout) and verifies every returned IPv4/IPv6 address
+ *    against the same public-address rules. Any non-public address, empty
+ *    result, timeout, or resolver error fails closed with `403` and zero
+ *    upstream `fetch`. Fresh TTL cache hits skip DNS because the cached body
+ *    came from a prior verified fetch.
+ *
+ * **Residual TOCTOU window (honest):** because this proxy uses Node's built-in
+ * `fetch()` with no `undici` dependency, `fetch()` performs its own DNS lookup
+ * when opening the socket, leaving a narrow TOCTOU window where an
+ * attacker-controlled low-TTL DNS server could rebind to a private IP between
+ * {@link resolvePublicHost} and connect (and `fetch()` follows HTTP redirects
+ * by default). Connect-time IP pinning (e.g. via an `undici` custom `Agent`
+ * dispatcher with a pinned `lookup` preserving TLS SNI/certificate checks,
+ * plus per-hop redirect validation) is intentionally deferred to avoid adding
+ * dependencies or re-implementing HTTP transport on raw `node:http(s)`.
  *
  * **Caching (issue #17) + single-flight (issue #27):** every client polls
  * this proxy every `REFRESH_INTERVAL_MS`, and multiple tabs/users poll the
@@ -62,7 +81,7 @@
  * {@link feedCacheStats} exposes hit/miss counters so the TTL can be tuned.
  */
 import { RSS_FEEDS, DEFAULT_FEED_TIMEOUT_MS } from '@/lib/rss'
-import { validateFeedUrl } from '@/lib/feed-url-guard'
+import { validateFeedUrl, resolvePublicHost } from '@/lib/feed-url-guard'
 
 /** Serializable result of a proxied feed fetch. */
 export interface FeedProxyResult {
@@ -254,6 +273,21 @@ async function fetchWithTtlCache(fetchableUrl: string): Promise<FeedProxyResult>
     setCacheEntry(fetchableUrl, entry)
     cacheHits += 1
     return { ok: true, status: 200, body: entry.body, fromCache: true }
+  }
+
+  // Fetch-time DNS resolution guard (issue #36): applies to both curated
+  // allowlist feeds and user feeds on every cache miss or stale revalidation.
+  // Fails closed with 403 before any upstream fetch if DNS resolves to any
+  // non-public address, returns no addresses, times out, or errors.
+  let hostname: string
+  try {
+    hostname = new URL(fetchableUrl).hostname
+  } catch {
+    return { ok: false, status: 403, body: 'Feed URL is not in the allowlist.' }
+  }
+  const resolution = await resolvePublicHost(hostname)
+  if (!resolution.ok) {
+    return { ok: false, status: 403, body: resolution.reason }
   }
 
   cacheMisses += 1
