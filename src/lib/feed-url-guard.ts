@@ -341,7 +341,7 @@ export function setHostLookup(lookup: HostLookup | null): void {
  * {@link isPublicHost}, non-IP strings fail closed instead of being treated as
  * hostnames.
  */
-function isPublicIp(address: string): boolean {
+export function isPublicIp(address: string): boolean {
   const normalized = normalizeHost(address)
   if (normalized === '') return false
   if (/^\d{1,3}(\.\d{1,3}){3}$/.test(normalized)) return !isPrivateIPv4(normalized)

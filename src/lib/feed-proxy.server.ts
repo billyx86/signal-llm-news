@@ -82,6 +82,7 @@
  */
 import { RSS_FEEDS, DEFAULT_FEED_TIMEOUT_MS } from '@/lib/rss'
 import { validateFeedUrl, resolvePublicHost } from '@/lib/feed-url-guard'
+import { pinnedFetch, PinnedFetchError } from '@/lib/pinned-fetch'
 
 /** Serializable result of a proxied feed fetch. */
 export interface FeedProxyResult {
@@ -302,7 +303,8 @@ async function fetchWithTtlCache(fetchableUrl: string): Promise<FeedProxyResult>
   }
 
   try {
-    const upstream = await fetch(fetchableUrl, {
+    const upstream = await pinnedFetch(fetchableUrl, {
+      addresses: resolution.addresses,
       signal: AbortSignal.timeout(DEFAULT_FEED_TIMEOUT_MS),
       ...(Object.keys(headers).length > 0 ? { headers } : {}),
     })
@@ -329,7 +331,13 @@ async function fetchWithTtlCache(fetchableUrl: string): Promise<FeedProxyResult>
       })
     }
     return { ok: upstream.ok, status: upstream.status, body }
-  } catch {
+  } catch (err) {
+    if (err instanceof PinnedFetchError && err.kind === 'rejected') {
+      return { ok: false, status: 403, body: err.reason }
+    }
+    if (err instanceof PinnedFetchError && err.kind === 'redirect-limit') {
+      return { ok: false, status: 502, body: err.reason }
+    }
     // Upstream unreachable / timed out. The client maps this to a per-feed
     // failure exactly like a failed browser fetch would. The cache is left
     // untouched so the retry can still revalidate.
