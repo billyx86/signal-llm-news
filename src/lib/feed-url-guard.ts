@@ -28,26 +28,22 @@
  *   `::ffff:a.b.c.d` IPv4-mapped IPv6);
  * - `localhost` / `*.localhost` hostnames are rejected outright.
  *
- * ## Fetch-time DNS resolution & residual TOCTOU window (issue #36)
+ * ## Fetch-time DNS resolution & connect-time IP pinning (issues #36, #40)
  * {@link isPublicHost} and {@link validateFeedUrl} stay pure and synchronous
  * so the browser settings panel can run them inline, which means they must
  * accept public DNS hostnames by name. On the server, {@link resolvePublicHost}
- * closes the static-DNS-to-private-IP gap at fetch time: it resolves the
- * hostname via `node:dns`'s `lookup(host, { all: true, family: 0 })` under a
- * bounded timeout (default {@link DEFAULT_DNS_TIMEOUT_MS}, 5 s), classifies
- * every returned IPv4/IPv6 address with the exact same private-range rules,
- * and fails closed on any non-public address, empty answer, timeout, or
- * resolver error.
+ * resolves the hostname via `node:dns`'s `lookup(host, { all: true, family: 0 })`
+ * under a bounded timeout (default {@link DEFAULT_DNS_TIMEOUT_MS}, 5 s),
+ * classifies every returned IPv4/IPv6 address with the exact same
+ * private-range rules, and fails closed on any non-public address, empty
+ * answer, timeout, or resolver error.
  *
- * **Residual limitation (honest):** because `feed-proxy.server.ts` uses
- * Node's built-in `fetch()` without an `undici` dependency, the socket
- * connect performs its own DNS lookup after {@link resolvePublicHost} returns.
- * A fast-TTL DNS-rebinding attacker can still swap the answer in that narrow
- * TOCTOU window between check and connect (and `fetch()` follows redirects by
- * default). Eliminating the TOCTOU window requires pinning the verified IP at
- * connect time (e.g. an `undici` custom `Agent` dispatcher with a pinned
- * `lookup` that preserves TLS SNI / certificate verification) and validating
- * redirect hops.
+ * To close the check-to-connect DNS-rebinding TOCTOU window,
+ * `feed-proxy.server.ts` passes the verified addresses to `pinnedFetch`
+ * (`src/lib/pinned-fetch.ts`), which pins the IP at connect time via a per-hop
+ * `undici` `Agent` (`connect.lookup`) while preserving TLS SNI and certificate
+ * verification against the original hostname, and validates every redirect hop
+ * with {@link validateFeedUrl} + {@link resolvePublicHost}.
  */
 
 /** A successful validation carries the canonical URL to store and fetch. */
@@ -86,8 +82,8 @@ export function isPublicHost(host: string): boolean {
   // IPv6 literal (contains a colon; brackets already stripped).
   if (hostname.includes(':')) return !isPrivateIPv6(hostname)
 
-  // Anything else is a public DNS name — allow. (DNS-rebinding caveat is
-  // documented at the top of this file.)
+  // Anything else is a public DNS name — allow. (Server-side DNS resolution
+  // and connect-time IP pinning are documented at the top of this file.)
   return true
 }
 
@@ -341,7 +337,7 @@ export function setHostLookup(lookup: HostLookup | null): void {
  * {@link isPublicHost}, non-IP strings fail closed instead of being treated as
  * hostnames.
  */
-function isPublicIp(address: string): boolean {
+export function isPublicIp(address: string): boolean {
   const normalized = normalizeHost(address)
   if (normalized === '') return false
   if (/^\d{1,3}(\.\d{1,3}){3}$/.test(normalized)) return !isPrivateIPv4(normalized)

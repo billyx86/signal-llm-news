@@ -202,11 +202,14 @@ The module is built so that **a single bad feed can never break the digest**:
 > Everything else is rejected with `403` before any DNS or network call is
 > made, and the proxy fetches the guard's *normalised* URL, never the raw user
 > input. Before every upstream fetch (cache miss or stale revalidation, for
-> **both** built-in and user feeds), the proxy also resolves the hostname via
+> **both** built-in and user feeds), the proxy resolves the hostname via
 > `resolvePublicHost` (`node:dns` `lookup(host, { all: true, family: 0 })` with
 > a 5 s timeout, failing closed on any non-public IP, empty answer, timeout, or
-> resolver error). Fresh TTL cache hits skip DNS because the cached body came
-> from a prior verified fetch.
+> resolver error) and fetches via `pinnedFetch` (`src/lib/pinned-fetch.ts`),
+> which pins the verified IP addresses at connect time via a per-hop `undici`
+> `Agent` while preserving TLS SNI/certificate verification and validating
+> every redirect hop. Fresh TTL cache hits skip DNS because the cached body
+> came from a prior verified fetch.
 > The proxy also keeps a short-TTL in-process cache per feed (120 s, see
 > `FEED_CACHE_TTL_MS` in `feed-proxy.server.ts`) and revalidates expired
 > entries with `If-None-Match` / `If-Modified-Since`, so multiple tabs or
@@ -241,24 +244,27 @@ app does not poll it twice. Changes take effect on the next 5-minute refresh
 | `nameFromFeedUrl(url)`           | Derives a display name from the host when the user gives none. |
 | `validateFeedUrl(raw)` (`src/lib/feed-url-guard.ts`) | SSRF-safe validation: `http(s)` + public host only. Pure and synchronous; shared by the proxy and the settings panel. |
 | `resolvePublicHost(host, opts?)` (`src/lib/feed-url-guard.ts`) | Async server-side DNS guard (issue #36): resolves all IPv4/IPv6 records with a 5 s timeout, checks every IP with the same private-range rules, and fails closed on errors/timeouts/empty answers. |
+| `pinnedFetch(url, opts?)` (`src/lib/pinned-fetch.ts`) | Server-only IP-pinned HTTP fetch (issue #40): builds a per-hop `undici` `Agent` with a pinned `connect.lookup` (no second DNS lookup, TLS SNI/cert verification preserved) and validates up to 3 redirect hops with `validateFeedUrl` + `resolvePublicHost`. |
 | `getActiveFeeds(userFeeds?)` (`src/lib/feed.ts`) | Built-in `RSS_FEEDS` + enabled, de-duplicated user feeds — what the pipeline fetches. |
 
-> ⚠️ **Fetch-time DNS guard & residual TOCTOU window (issue #36)** —
+> 🔒 **Fetch-time DNS guard, connect-time IP pinning & redirect validation (issues #36, #40)** —
 > `validateFeedUrl` stays pure and synchronous so the browser settings panel
 > can validate inline, while `proxyFeedXml` runs `resolvePublicHost` on the
 > server before every upstream fetch (cache miss or stale revalidation, for
 > both built-in and user feeds) and refuses with `403` if any resolved address
 > is private/loopback/link-local/reserved or if DNS fails or times out.
 >
-> **What remains out of scope (honest):** because the proxy uses Node's
-> built-in `fetch()` without an `undici` dependency, `fetch()` performs its own
-> DNS lookup when opening the socket. A fast-TTL attacker-controlled DNS server
-> can still return a public IP for `resolvePublicHost` and rebind to a private
-> IP in that narrow TOCTOU window before connect (and `fetch()` follows HTTP
-> redirects by default). Closing that residual window requires connect-time IP
-> pinning — e.g. an `undici` custom `Agent` dispatcher with a pinned `lookup`
-> preserving TLS SNI/certificate verification plus per-hop redirect validation
-> — tracked as a follow-up.
+> Upstream requests then go through `pinnedFetch` (`src/lib/pinned-fetch.ts`),
+> which passes the pre-verified IP addresses into a per-hop `undici` `Agent`
+> (`connect.lookup`) so TCP/TLS connects directly to the verified IP with zero
+> follow-up DNS lookup — closing the check-to-connect DNS-rebinding TOCTOU
+> window without weakening TLS SNI or certificate hostname verification (the
+> original URL and hostname are never rewritten). Redirects are handled
+> manually (`redirect: 'manual'`, up to 3 hops): each `Location` target is
+> validated with `validateFeedUrl` (including embedded-credentials rejection)
+> and `resolvePublicHost`, fetched with a fresh pinned `Agent`, and never
+> receives forwarded custom headers (such as `If-None-Match`) or sensitive auth
+> headers. Any rejected redirect fails closed with `403`.
 
 ### Cross-tab sync (issue #22)
 
