@@ -13,10 +13,12 @@
  * upstream fetch (issue #36) — failing closed with `403` if DNS returns any
  * non-public address, an empty answer, a timeout, or an error.
  *
- * Note on residual TOCTOU: because the proxy uses Node's built-in `fetch()`
- * without a custom `undici` dispatcher, `fetch()` performs its own DNS lookup
- * on connect; connect-time IP pinning is deferred and documented in
- * `feed-proxy.server.ts` and `README.md`.
+ * Connect-time IP pinning & redirect safety (issue #40): upstream HTTP fetches
+ * run through `pinnedFetch` (`pinned-fetch.ts`, server-only), which attaches a
+ * per-hop `undici` `Agent` with a pinned `connect.lookup` returning only the
+ * pre-verified IPs (preserving TLS SNI and certificate verification against the
+ * original hostname) and validates every redirect hop with `validateFeedUrl` +
+ * `resolvePublicHost` before connecting.
  */
 import { createServerFn } from '@tanstack/react-start'
 import { z } from 'zod'

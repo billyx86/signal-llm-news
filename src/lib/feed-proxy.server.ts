@@ -16,7 +16,7 @@
  * **SSRF safety:** a proxy that accepts an arbitrary `?url=` is an
  * open server-side-request-forgery vector — an attacker could point it at
  * internal hosts (`http://169.254.169.254/...`, `http://127.0.0.1/...`) and
- * read the response. Three layers apply:
+ * read the response. Four layers apply:
  *
  * 1. **Built-in allowlist** — a URL that exactly matches one of the app's
  *    curated {@link RSS_FEEDS} entries passes the URL gate as-is.
@@ -36,16 +36,19 @@
  *    result, timeout, or resolver error fails closed with `403` and zero
  *    upstream `fetch`. Fresh TTL cache hits skip DNS because the cached body
  *    came from a prior verified fetch.
- *
- * **Residual TOCTOU window (honest):** because this proxy uses Node's built-in
- * `fetch()` with no `undici` dependency, `fetch()` performs its own DNS lookup
- * when opening the socket, leaving a narrow TOCTOU window where an
- * attacker-controlled low-TTL DNS server could rebind to a private IP between
- * {@link resolvePublicHost} and connect (and `fetch()` follows HTTP redirects
- * by default). Connect-time IP pinning (e.g. via an `undici` custom `Agent`
- * dispatcher with a pinned `lookup` preserving TLS SNI/certificate checks,
- * plus per-hop redirect validation) is intentionally deferred to avoid adding
- * dependencies or re-implementing HTTP transport on raw `node:http(s)`.
+ * 4. **Connect-time IP pinning & per-hop redirect validation** (issue #40) —
+ *    upstream requests run through {@link pinnedFetch} (`pinned-fetch.ts`),
+ *    which builds a per-hop `undici` `Agent` whose `connect.lookup` returns
+ *    **only** the pre-verified IP addresses from {@link resolvePublicHost} (no
+ *    second DNS lookup at connect time, closing the DNS-rebinding TOCTOU
+ *    window). The original URL and hostname stay untouched so Node TLS
+ *    performs standard SNI and certificate hostname verification. Redirects
+ *    are handled manually (`redirect: 'manual'`, up to 3 hops): each `Location`
+ *    target is validated with {@link validateFeedUrl} (plus embedded
+ *    credentials rejection) and {@link resolvePublicHost}, then fetched with a
+ *    fresh pinned `Agent` without forwarding caller headers across redirects.
+ *    Rejected redirects map to `403`; exceeding the redirect limit maps to
+ *    `502`.
  *
  * **Caching (issue #17) + single-flight (issue #27):** every client polls
  * this proxy every `REFRESH_INTERVAL_MS`, and multiple tabs/users poll the
